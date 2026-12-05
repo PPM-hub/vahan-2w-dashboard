@@ -262,3 +262,126 @@ class Dash:
             return pd.DataFrame()
         out = pd.concat(parts, ignore_index=True)
         return out.join(info, on="office_code")
+
+
+# ---------------------------------------------------------------- town x OEM share
+def town_oem(dash: "Dash") -> pd.DataFrame:
+    """Long table: town, maker, regs, share (within the town), town_total — for the current filters."""
+    d = dash._slice()
+    d = d[d["fy"].isin(dash.fys)]
+    g = d.groupby(["town", "maker"], as_index=False)["regs"].sum()
+    g = g[g["regs"] > 0]
+    tot = g.groupby("town")["regs"].transform("sum")
+    g["town_total"] = tot
+    g["share"] = g["regs"] / tot
+    return g.sort_values(["town_total", "regs"], ascending=[False, False]).reset_index(drop=True)
+
+
+def town_oem_pivot(long: pd.DataFrame, top_n: int = 8, values: str = "share") -> pd.DataFrame:
+    """Towns down, the top-N makers (by volume in the selection) across, then Others and Total."""
+    if long.empty:
+        return pd.DataFrame()
+    top = long.groupby("maker")["regs"].sum().sort_values(ascending=False).head(top_n).index.tolist()
+    lg = long.assign(col=long["maker"].where(long["maker"].isin(top), "Others"))
+    p = lg.pivot_table(index="town", columns="col", values="regs", aggfunc="sum", fill_value=0)
+    cols = top + (["Others"] if "Others" in p.columns else [])
+    p = p.reindex(columns=cols, fill_value=0)
+    total = p.sum(axis=1)
+    p = p.loc[total.sort_values(ascending=False).index]
+    total = total.loc[p.index]
+    # all-towns row first
+    all_row = p.sum(axis=0).to_frame().T
+    all_row.index = ["All towns"]
+    p = pd.concat([all_row, p])
+    total = pd.concat([pd.Series([total.sum()], index=["All towns"]), total])
+    if values == "share":
+        p = p.div(total.where(total > 0), axis=0)
+    p.insert(0, "Total", total.astype(int))
+    return p.reset_index().rename(columns={"index": "Town"})
+
+
+# ---------------------------------------------------------------- segment split from uploaded ratios
+def _norm(s: str) -> str:
+    return " ".join(str(s or "").upper().replace(".", " ").split())
+
+
+def clean_ratios(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Tidy an uploaded ratio sheet. Returns (town, oem, segment, ratio as a fraction) and notes.
+    Columns are matched by name (Town, OEM/Maker/Manufacturer optional, Segment, Ratio/Share/%).
+    Ratios may be fractions (0.4) or percentages (40); each town (or town+OEM) group is scaled to 100%."""
+    notes: list[str] = []
+    cols = {c: _norm(c) for c in raw.columns}
+    pick = lambda *names: next((c for c, n in cols.items() if any(n == x or n.startswith(x) for x in names)), None)
+    c_town, c_seg = pick("TOWN", "CITY"), pick("SEGMENT", "SEG")
+    c_oem = pick("OEM", "MAKER", "MANUFACTURER", "BRAND")
+    c_ratio = pick("RATIO", "SHARE", "%", "PERCENT", "SPLIT", "MIX")
+    if not (c_town and c_seg and c_ratio):
+        raise ValueError("The sheet needs columns named Town, Segment and Ratio (OEM is optional).")
+    df = pd.DataFrame({
+        "town": raw[c_town].astype(str).str.strip(),
+        "oem": raw[c_oem].fillna("").astype(str).str.strip() if c_oem else "",
+        "segment": raw[c_seg].astype(str).str.strip(),
+        "ratio": pd.to_numeric(raw[c_ratio].astype(str).str.replace("%", "", regex=False).str.strip(), errors="coerce"),
+    })
+    df["oem"] = df["oem"].replace({"nan": "", "None": "", "All": "", "ALL": ""})
+    df = df[(df["town"] != "") & (df["town"].str.lower() != "nan") & (df["segment"] != "") & df["ratio"].notna()]
+    bad = df[df["ratio"] < 0]
+    if len(bad):
+        notes.append(f"{len(bad)} negative ratios were dropped.")
+        df = df[df["ratio"] >= 0]
+    df = df.groupby(["town", "oem", "segment"], as_index=False)["ratio"].sum()
+    df["ratio"] = df["ratio"].astype(float)
+    sums = df.groupby(["town", "oem"])["ratio"].transform("sum")
+    pct_groups = sums > 1.5  # written as percentages
+    df.loc[pct_groups, "ratio"] = df.loc[pct_groups, "ratio"] / 100
+    sums = df.groupby(["town", "oem"])["ratio"].transform("sum")
+    off = df.loc[(sums - 1).abs() > 0.02, ["town", "oem"]].drop_duplicates()
+    if len(off):
+        sample = ", ".join((r.town + (f" / {r.oem}" if r.oem else "")) for r in off.head(5).itertuples())
+        notes.append(f"{len(off)} town groups didn't add up to 100% and were scaled to 100% ({sample}{'…' if len(off) > 5 else ''}).")
+    df["ratio"] = df["ratio"] / sums.where(sums > 0)
+    df = df[df["ratio"].notna()]
+    return df.reset_index(drop=True), notes
+
+
+def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Split each town x maker's registrations into segments.
+    A ratio row with an OEM applies to makers whose Vahan name matches it (e.g. 'Hero' -> HERO MOTOCORP LTD);
+    otherwise the town's rows with a blank OEM apply. Towns without ratios go to 'Unassigned'."""
+    notes: list[str] = []
+    long = town_oem(dash)
+    if long.empty:
+        return pd.DataFrame(columns=["town", "maker", "segment", "regs"]), notes
+    if ratios is None or ratios.empty:
+        out = long[["town", "maker", "regs"]].assign(segment="Unassigned")
+        return out, ["No segment ratios uploaded yet."]
+    r = ratios.copy()
+    r["town_n"], r["oem_n"] = r["town"].map(_norm), r["oem"].map(_norm)
+    by_town = {t: g for t, g in r.groupby("town_n")}
+    unknown_towns = sorted(set(r["town"]) - set(dash.df["town"].dropna()), key=str)
+    if unknown_towns:
+        notes.append("Towns in the sheet that aren't in the RTO mapping: " + ", ".join(unknown_towns[:8]) + ("…" if len(unknown_towns) > 8 else ""))
+    parts, missing = [], set()
+    for (town, maker), regs in long.set_index(["town", "maker"])["regs"].items():
+        g = by_town.get(_norm(town))
+        if g is None:
+            missing.add(town)
+            parts.append((town, maker, "Unassigned", float(regs)))
+            continue
+        mk = _norm(maker)
+        oem_rows = g[g["oem_n"] != ""]
+        hit = oem_rows[[bool(o) and (mk == o or mk.startswith(o + " ") or o in mk) for o in oem_rows["oem_n"]]]
+        if len(hit):
+            best = hit.loc[hit["oem_n"].str.len().idxmax(), "oem_n"]
+            use = hit[hit["oem_n"] == best]
+        else:
+            use = g[g["oem_n"] == ""]
+        if use.empty:
+            parts.append((town, maker, "Unassigned", float(regs)))
+            continue
+        for s in use.itertuples():
+            parts.append((town, maker, s.segment, float(regs) * float(s.ratio)))
+    if missing:
+        notes.append(f"No ratios for {len(missing)} town(s), shown as Unassigned: " + ", ".join(sorted(missing)[:8]) + ("…" if len(missing) > 8 else ""))
+    out = pd.DataFrame(parts, columns=["town", "maker", "segment", "regs"])
+    return out, notes

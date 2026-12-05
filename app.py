@@ -71,6 +71,43 @@ def start_refresh(admin_key: str) -> tuple[bool, str]:
     return False, f"Supabase refused the request ({r.status_code})."
 
 
+def save_ratios(admin_key: str, ratios: pd.DataFrame) -> tuple[bool, str]:
+    rows = ratios[["town", "oem", "segment", "ratio"]].to_dict("records")
+    try:
+        r = requests.post(f"{_secret('SUPABASE_URL')}/rest/v1/rpc/vahan_set_segment_ratios", headers=_headers(),
+                          json={"p_key": admin_key, "p_rows": rows}, timeout=60)
+    except requests.RequestException as e:
+        return False, f"Couldn't reach Supabase: {e}"
+    if r.status_code == 200:
+        return True, f"Saved {r.json()} ratios. Everyone now sees the new segment split."
+    if "not allowed" in r.text:
+        return False, "That admin key isn't right."
+    return False, f"Supabase refused the ratios ({r.status_code}): {r.text[:200]}"
+
+
+def ratio_template_xlsx(towns: list[str]) -> bytes:
+    import io
+    buf = io.BytesIO()
+    segs = ["Motorcycle", "Scooter", "Moped"]
+    rows = [{"Town": tw, "OEM": "", "Segment": s, "Ratio": None} for tw in towns for s in segs]
+    help_rows = [
+        ["How to fill the Ratios sheet"],
+        ["Town: exactly as in the dashboard's Town filter (one row per town and segment)."],
+        ["OEM: leave blank to apply the town's ratios to every manufacturer. Write a name (e.g. Hero, TVS, Honda) to give that maker its own ratios in that town; it overrides the blank row."],
+        ["Segment: your own segment names (rename or add rows freely, e.g. Motorcycle 100-125cc, Scooter, Moped, EV)."],
+        ["Ratio: a fraction (0.45) or a percentage (45). Each town (or town + OEM) should add up to 100%; the app scales it if not."],
+        ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
+    ]
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        pd.DataFrame(rows).to_excel(xw, sheet_name="Ratios", index=False)
+        pd.DataFrame(help_rows).to_excel(xw, sheet_name="Instructions", index=False, header=False)
+        ws = xw.book["Ratios"]
+        for col, w in zip("ABCD", (18, 16, 22, 10)):
+            ws.column_dimensions[col].width = w
+        xw.book["Instructions"].column_dimensions["A"].width = 120
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------- formatting
 def fmt(n) -> str:
     """Indian digit grouping: 12,34,567."""
@@ -166,6 +203,35 @@ with st.sidebar:
         if st.button("Refresh now", disabled=not key):
             ok, msg = start_refresh(key)
             (st.success if ok else st.error)(msg)
+        st.divider()
+        st.markdown("**Segment ratios**")
+        _at = payload.get("segment_ratios_at")
+        st.caption(f"{len(payload.get('segment_ratios') or [])} ratios saved" + (f", last upload {datetime.fromisoformat(_at.replace('Z', '+00:00')).astimezone(IST):%d %b %H:%M} IST" if _at else "") + ".")
+        _towns = sorted(pd.DataFrame(payload.get("offices") or [])["town"].dropna().unique()) if payload.get("offices") else []
+        st.download_button("Download template (Excel)", ratio_template_xlsx(_towns), file_name="segment_ratios_template.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl-ratio-template")
+        up = st.file_uploader("Upload ratios (Excel or CSV)", type=["xlsx", "csv"], key="ratio_upload")
+        if up is not None:
+            try:
+                if up.name.lower().endswith(".csv"):
+                    raw = pd.read_csv(up)
+                else:
+                    sheets = pd.read_excel(up, sheet_name=None)
+                    raw = next((v for k_, v in sheets.items() if k_.strip().lower() == "ratios"), next(iter(sheets.values())))
+                clean, notes = vl.clean_ratios(raw)
+                st.success(f"{len(clean)} ratios · {clean['town'].nunique()} towns · {clean['segment'].nunique()} segments"
+                           + (f" · {clean.loc[clean['oem'] != '', 'oem'].nunique()} OEM-specific" if (clean["oem"] != "").any() else ""))
+                for n_ in notes:
+                    st.warning(n_)
+                st.dataframe(clean.assign(ratio=(clean["ratio"] * 100).round(1)).rename(columns={"ratio": "ratio %"}).head(50),
+                             hide_index=True, height=220)
+                if st.button("Save ratios", disabled=not key or clean.empty, help="Replaces all saved ratios"):
+                    ok, msg = save_ratios(key, clean)
+                    (st.success if ok else st.error)(msg)
+                    if ok:
+                        load_payload.clear()
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Couldn't read that file: {e}")
 
 # ---------------------------------------------------------------- filters
 if compact:
@@ -412,14 +478,114 @@ def rto_section():
                            mime="text/csv", key="dl-rto-x-maker")
 
 
+def _pct_cols(df_: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    df_ = df_.copy()
+    for c_ in cols:
+        df_[c_] = pd.to_numeric(df_[c_], errors="coerce") * 100
+    return df_
+
+
+def _wide_table(wide: pd.DataFrame, first: str, as_share: bool, fname: str, long_csv: bytes | None = None):
+    """Pinned first column, Total, then one column per maker/segment (short headers on phones)."""
+    value_cols = [c_ for c_ in wide.columns if c_ not in (first, "Total")]
+    show_df = _pct_cols(wide, value_cols) if as_share else wide
+    conf = {first: st.column_config.TextColumn(first, pinned=True, width=118 if compact else None),
+            "Total": st.column_config.NumberColumn("Total", format="localized")}
+    for c_ in value_cols:
+        label = short_name(c_, 14 if compact else 22) if c_ not in ("Others", "Unassigned") else c_
+        conf[c_] = (st.column_config.NumberColumn(label, format="%.1f%%", help=c_) if as_share
+                    else st.column_config.NumberColumn(label, format="localized", help=c_))
+    st.dataframe(show_df, column_config=conf, hide_index=True, width="stretch", height=min(520, 38 + 35 * max(len(show_df), 1)))
+    st.download_button("Download CSV", long_csv if long_csv is not None else wide.to_csv(index=False).encode("utf-8"),
+                       file_name=fname, mime="text/csv", key=f"dl-{fname}")
+
+
+def town_section():
+    st.subheader("Town × manufacturer share")
+    c1, c2 = st.columns([1, 1])
+    view = c1.radio("Show", ["Market share", "Registrations"], horizontal=True, key="town_view")
+    top_n = c2.slider("Manufacturers shown", 3, 20, 8, key="town_topn", help="The biggest makers in the selection; the rest go into Others")
+    long = vl.town_oem(d)
+    if long.empty:
+        st.info("No registrations for this selection.")
+        return
+    wide = vl.town_oem_pivot(long, top_n, "share" if view == "Market share" else "regs")
+    csv = long.assign(share=(long["share"] * 100).round(2)).rename(columns={"share": "share_in_town_%"}).to_csv(index=False).encode("utf-8")
+    _wide_table(wide, "Town", view == "Market share", "vahan_town_x_manufacturer.csv", csv)
+    st.caption(f"Each cell is the maker's share of that town's registrations for {span or 'the selection'}"
+               f"{', ' + ', '.join(fuels) if fuels else ''}. Hub, town, RTO, year, month and fuel filters apply. "
+               "Download gives every maker, not just the top ones.")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _ratios_frame(raw: tuple) -> pd.DataFrame:
+    r = pd.DataFrame(list(raw), columns=["town", "oem", "segment", "ratio"])
+    r["ratio"] = pd.to_numeric(r["ratio"], errors="coerce")
+    return r
+
+
+def segment_section():
+    st.subheader("Segments")
+    saved = payload.get("segment_ratios") or []
+    if not saved:
+        st.info("Upload your town-wise segment ratios to split these registrations into your segments: "
+                "menu (top left) → Admin → enter the admin key → Download template, fill it in, Upload ratios → Save ratios.")
+        return
+    ratios = _ratios_frame(tuple((x["town"], x.get("oem") or "", x["segment"], x["ratio"]) for x in saved))
+    split, notes = vl.segment_split(d, ratios)
+    if split.empty:
+        st.info("No registrations for this selection.")
+        return
+    seg = split.groupby("segment")["regs"].sum().sort_values(ascending=False)
+    total = seg.sum()
+    summary = pd.DataFrame({"Segment": seg.index, "Registrations": seg.round().astype(int).values,
+                            "Share": (seg / total * 100).values if total else 0})
+    st.dataframe(summary, hide_index=True, width="stretch",
+                 column_config={"Segment": st.column_config.TextColumn(pinned=True),
+                                "Registrations": st.column_config.NumberColumn(format="localized"),
+                                "Share": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100)})
+    for n_ in notes:
+        st.caption("Note: " + n_)
+    seg_order = list(seg.index)
+
+    st.markdown("**By town**")
+    tview = st.radio("Town view", ["Registrations", "Segment mix"], horizontal=True, key="seg_town_view", label_visibility="collapsed")
+    tw = split.pivot_table(index="town", columns="segment", values="regs", aggfunc="sum", fill_value=0).reindex(columns=seg_order, fill_value=0)
+    tw_tot = tw.sum(axis=1)
+    tw = tw.loc[tw_tot.sort_values(ascending=False).index]
+    tw_tot = tw_tot.loc[tw.index]
+    tw_out = tw.div(tw_tot.where(tw_tot > 0), axis=0) if tview == "Segment mix" else tw.round().astype(int)
+    tw_out.insert(0, "Total", tw_tot.round().astype(int))
+    _wide_table(tw_out.reset_index().rename(columns={"town": "Town"}), "Town", tview == "Segment mix", "vahan_town_x_segment.csv")
+
+    st.markdown("**By manufacturer**")
+    mview = st.radio("Maker view", ["Registrations", "Share within segment"], horizontal=True, key="seg_maker_view", label_visibility="collapsed")
+    mk = split.pivot_table(index="maker", columns="segment", values="regs", aggfunc="sum", fill_value=0).reindex(columns=seg_order, fill_value=0)
+    mk_tot = mk.sum(axis=1)
+    mk = mk.loc[mk_tot.sort_values(ascending=False).index]
+    mk_tot = mk_tot.loc[mk.index]
+    mk_out = mk.div(mk.sum(axis=0).where(mk.sum(axis=0) > 0), axis=1) if mview == "Share within segment" else mk.round().astype(int)
+    mk_out.insert(0, "Total", mk_tot.round().astype(int))
+    mk_out.index = [short_name(m_, 22) if compact else m_ for m_ in mk_out.index]
+    long_csv = split.assign(regs=split["regs"].round(1)).to_csv(index=False).encode("utf-8")
+    _wide_table(mk_out.reset_index().rename(columns={"index": "Manufacturer"}), "Manufacturer", mview == "Share within segment",
+                "vahan_manufacturer_x_segment.csv", long_csv)
+    st.caption("Segment volumes are estimates: each town's (or town + maker's) Vahan registrations × your uploaded ratios. "
+               "Share within segment = the maker's share of that segment's estimated volume.")
+
+
 if compact:
-    tab_trend, tab_makers, tab_rto, tab_mix = st.tabs(["Trend", "Makers", "RTOs", "Fuel & hub"])
+    tab_trend, tab_makers, tab_towns, tab_rto, tab_seg, tab_mix = st.tabs(["Trend", "Makers", "Towns", "RTOs", "Segments", "Fuel & hub"])
     with tab_trend:
         month_chart()
     with tab_makers:
         maker_section()
+    with tab_towns:
+        town_section()
     with tab_rto:
         rto_section()
+    with tab_seg:
+        segment_section()
     with tab_mix:
         fuel_section()
         hub_section()
@@ -431,6 +597,8 @@ else:
     fuel_section()
     hub_section()
     maker_section()
+    town_section()
+    segment_section()
     rto_section()
 
 st.caption(f"MoM = growth of {vl.month_label(k['focus']) if k['focus'] else 'the latest selected month'} over the month before; "
