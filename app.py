@@ -85,16 +85,25 @@ def save_ratios(admin_key: str, ratios: pd.DataFrame) -> tuple[bool, str]:
     return False, f"Supabase refused the ratios ({r.status_code}): {r.text[:200]}"
 
 
+SEGMENTS = ["M1", "M2", "M3", "S1", "S2", "S3", "Scooter", "Moped"]  # display and template order
+
+
+def segment_order(names) -> list:
+    """Known segments in SEGMENTS order, then any others, Unassigned last."""
+    rank = {s_.lower(): i for i, s_ in enumerate(SEGMENTS)}
+    return sorted(names, key=lambda n: (str(n) == "Unassigned", rank.get(str(n).strip().lower(), len(SEGMENTS)), str(n)))
+
+
 def ratio_template_xlsx(towns: list[str]) -> bytes:
     import io
     buf = io.BytesIO()
-    segs = ["Motorcycle", "Scooter", "Moped"]
+    segs = SEGMENTS
     rows = [{"Town": tw, "OEM": "", "Segment": s, "Ratio": None} for tw in towns for s in segs]
     help_rows = [
         ["How to fill the Ratios sheet"],
         ["Town: exactly as in the dashboard's Town filter (one row per town and segment)."],
         ["OEM: leave blank to apply the town's ratios to every manufacturer. Write a name (e.g. Hero, TVS, Honda) to give that maker its own ratios in that town; it overrides the blank row."],
-        ["Segment: your own segment names (rename or add rows freely, e.g. Motorcycle 100-125cc, Scooter, Moped, EV)."],
+        ["Segment: M1, M2, M3, S1, S2, S3, Scooter, Moped (one row each per town; leave a segment out or put 0 if a town has none)."],
         ["Ratio: a fraction (0.45) or a percentage (45). Each town (or town + OEM) should add up to 100%; the app scales it if not."],
         ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
     ]
@@ -536,7 +545,8 @@ def segment_section():
     if split.empty:
         st.info("No registrations for this selection.")
         return
-    seg = split.groupby("segment")["regs"].sum().sort_values(ascending=False)
+    seg = split.groupby("segment")["regs"].sum()
+    seg = seg.reindex(segment_order(seg.index))
     total = seg.sum()
     summary = pd.DataFrame({"Segment": seg.index, "Registrations": seg.round().astype(int).values,
                             "Share": (seg / total * 100).values if total else 0})
