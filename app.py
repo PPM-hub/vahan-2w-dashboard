@@ -4,8 +4,15 @@ Run locally:   streamlit run app.py
 Secrets (.streamlit/secrets.toml or Streamlit Cloud > Settings > Secrets):
     SUPABASE_URL = "https://<project>.supabase.co"
     SUPABASE_ANON_KEY = "<anon / publishable key>"
-Viewers only read data. "Refresh now" sits under Admin in the sidebar and needs the admin key,
-which is checked inside Supabase (public.vahan_refresh_with_key); it is never stored in this app.
+Viewers only read data. Admin tools (Refresh now, segment ratios) show only after "Admin sign-in" with an
+email listed in ADMIN_EMAILS. Needs these secrets too (never in the repo):
+    ADMIN_EMAILS = "you@company.com"          # comma-separated
+    ADMIN_KEY = "<admin key>"                  # checked inside Supabase
+    [auth]                                     # Streamlit st.login (OpenID Connect)
+    redirect_uri = "https://<app>.streamlit.app/oauth2callback"
+    cookie_secret = "<random string>"
+    client_id = "..."; client_secret = "..."
+    server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
 """
 from __future__ import annotations
 
@@ -67,7 +74,7 @@ def start_refresh(admin_key: str) -> tuple[bool, str]:
     if r.status_code == 200:
         return True, f"Refresh started (run {r.json()}). It takes about 15 minutes; reload the data after that."
     if "not allowed" in r.text:
-        return False, "That admin key isn't right."
+        return False, "ADMIN_KEY in the app's secrets doesn't match Supabase."
     return False, f"Supabase refused the request ({r.status_code})."
 
 
@@ -81,7 +88,7 @@ def save_ratios(admin_key: str, ratios: pd.DataFrame) -> tuple[bool, str]:
     if r.status_code == 200:
         return True, f"Saved {r.json()} ratios. Everyone now sees the new segment split."
     if "not allowed" in r.text:
-        return False, "That admin key isn't right."
+        return False, "ADMIN_KEY in the app's secrets doesn't match Supabase."
     return False, f"Supabase refused the ratios ({r.status_code}): {r.text[:200]}"
 
 
@@ -96,7 +103,7 @@ def ratio_template_xlsx(towns: list[str]) -> bytes:
         ["OEM: leave blank to apply the town's ratios to every manufacturer. Write a name (e.g. Hero, TVS, Honda) to give that maker its own ratios in that town; it overrides the blank row."],
         ["Segment: your own segment names (rename or add rows freely, e.g. Motorcycle 100-125cc, Scooter, Moped, EV)."],
         ["Ratio: a fraction (0.45) or a percentage (45). Each town (or town + OEM) should add up to 100%; the app scales it if not."],
-        ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
+        ["Upload (owner only): dashboard menu (top left) > Admin sign-in > Admin > Upload ratios > Save ratios."],
     ]
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         pd.DataFrame(rows).to_excel(xw, sheet_name="Ratios", index=False)
@@ -181,26 +188,50 @@ except Exception:  # noqa: BLE001
     pass
 _is_phone = any(s in _ua for s in ("Mobi", "Android", "iPhone", "iPad"))
 
-# ---------------------------------------------------------------- sidebar: admin
-with st.sidebar:
-    compact = st.toggle("Phone layout", value=_is_phone, help="Fewer columns, folded filters and tabs. Switches on by itself on phones.")
-    st.subheader("Data")
-    if status.get("last_refresh"):
-        lr = datetime.fromisoformat(status["last_refresh"].replace("Z", "+00:00")).astimezone(IST)
-        st.write(f"Vahan data refreshed **{lr:%d %b, %H:%M} IST**. Updates daily at 10:00 IST.")
-    if status.get("jobs_left"):
-        st.info(f"A refresh is running: {status['jobs_left']} offices to go.")
-    diff = (status.get("portal_total") or 0) - (status.get("office_total") or 0)
-    if diff == 0:
-        st.success("RTO figures add up to Vahan's state total.")
-    else:
-        st.warning(f"RTO figures are {fmt(abs(diff))} {'short of' if diff > 0 else 'over'} Vahan's state total.")
-    if st.button("Reload data", help="Fetch the latest stored figures from Supabase"):
-        load_payload.clear()
-        st.rerun()
-    with st.expander("Admin"):
-        key = st.text_input("Admin key", type="password", help="Only needed to start a fresh pull from Vahan.")
-        if st.button("Refresh now", disabled=not key):
+# ---------------------------------------------------------------- admin (sign-in)
+def _admin_emails() -> set[str]:
+    raw = _secret("ADMIN_EMAILS") or ""
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).replace(";", ",").split(",")
+    return {str(e).strip().lower() for e in items if str(e).strip()}
+
+
+def _login_ready() -> bool:
+    try:
+        return "auth" in st.secrets and bool(_secret("ADMIN_KEY")) and bool(_admin_emails())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _viewer_email() -> str:
+    try:
+        if st.user.is_logged_in:
+            info = st.user.to_dict()
+            return str(info.get("email") or info.get("preferred_username") or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def admin_section() -> None:
+    """Admin tools show only to a signed-in email listed in ADMIN_EMAILS; the key stays in the app's secrets."""
+    st.divider()
+    if not _login_ready():
+        st.caption("Admin sign-in isn't set up yet.")
+        return
+    email = _viewer_email()
+    if not email:
+        if st.button("Admin sign-in", help="For the dashboard owner only"):
+            st.login()
+        return
+    if email not in _admin_emails():
+        st.caption(f"Signed in as {email}. This account has view access only.")
+        if st.button("Sign out"):
+            st.logout()
+        return
+    key = _secret("ADMIN_KEY")
+    with st.expander("Admin", expanded=False):
+        st.caption(f"Signed in as {email}")
+        if st.button("Refresh now"):
             ok, msg = start_refresh(key)
             (st.success if ok else st.error)(msg)
         st.divider()
@@ -225,13 +256,35 @@ with st.sidebar:
                     st.warning(n_)
                 st.dataframe(clean.assign(ratio=(clean["ratio"] * 100).round(1)).rename(columns={"ratio": "ratio %"}).head(50),
                              hide_index=True, height=220)
-                if st.button("Save ratios", disabled=not key or clean.empty, help="Replaces all saved ratios"):
+                if st.button("Save ratios", disabled=clean.empty, help="Replaces all saved ratios"):
                     ok, msg = save_ratios(key, clean)
                     (st.success if ok else st.error)(msg)
                     if ok:
                         load_payload.clear()
             except Exception as e:  # noqa: BLE001
                 st.error(f"Couldn't read that file: {e}")
+        if st.button("Sign out", key="admin-signout"):
+            st.logout()
+
+
+# ---------------------------------------------------------------- sidebar: admin
+with st.sidebar:
+    compact = st.toggle("Phone layout", value=_is_phone, help="Fewer columns, folded filters and tabs. Switches on by itself on phones.")
+    st.subheader("Data")
+    if status.get("last_refresh"):
+        lr = datetime.fromisoformat(status["last_refresh"].replace("Z", "+00:00")).astimezone(IST)
+        st.write(f"Vahan data refreshed **{lr:%d %b, %H:%M} IST**. Updates daily at 10:00 IST.")
+    if status.get("jobs_left"):
+        st.info(f"A refresh is running: {status['jobs_left']} offices to go.")
+    diff = (status.get("portal_total") or 0) - (status.get("office_total") or 0)
+    if diff == 0:
+        st.success("RTO figures add up to Vahan's state total.")
+    else:
+        st.warning(f"RTO figures are {fmt(abs(diff))} {'short of' if diff > 0 else 'over'} Vahan's state total.")
+    if st.button("Reload data", help="Fetch the latest stored figures from Supabase"):
+        load_payload.clear()
+        st.rerun()
+    admin_section()
 
 # ---------------------------------------------------------------- filters
 if compact:
@@ -528,8 +581,7 @@ def segment_section():
     st.subheader("Segments")
     saved = payload.get("segment_ratios") or []
     if not saved:
-        st.info("Upload your town-wise segment ratios to split these registrations into your segments: "
-                "menu (top left) → Admin → enter the admin key → Download template, fill it in, Upload ratios → Save ratios.")
+        st.info("No segment ratios yet. The dashboard owner uploads them from menu (top left) → Admin sign-in → Admin.")
         return
     ratios = _ratios_frame(tuple((x["town"], x.get("oem") or "", x["segment"], x["ratio"]) for x in saved))
     split, notes = vl.segment_split(d, ratios)
