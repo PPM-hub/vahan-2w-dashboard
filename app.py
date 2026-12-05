@@ -94,27 +94,65 @@ def segment_order(names) -> list:
     return sorted(names, key=lambda n: (str(n) == "Unassigned", rank.get(str(n).strip().lower(), len(SEGMENTS)), str(n)))
 
 
-def ratio_template_xlsx(towns: list[str]) -> bytes:
+DEFAULT_OEM = "All other makers"
+
+
+def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
+    """One row per town x manufacturer (biggest first), plus an 'All other makers' row per town; one column per segment."""
     import io
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
     buf = io.BytesIO()
-    segs = SEGMENTS
-    rows = [{"Town": tw, "OEM": "", "Segment": s, "Ratio": None} for tw in towns for s in segs]
+    fy = int(data["fy"].max()) if len(data) else None
+    ref = data[data["fy"] == fy] if fy else data
+    vol = ref.dropna(subset=["town"]).groupby(["town", "maker"])["regs"].sum()
+    vol = vol[vol > 0]
+    reg_col = f"Regs FY{fy % 100:02d}-{(fy + 1) % 100:02d}" if fy else "Regs"
+    rows = []
+    for town in sorted(data["town"].dropna().unique()):
+        rows.append({"Town": town, "OEM": DEFAULT_OEM, reg_col: None})
+        if town in vol.index.get_level_values(0):
+            for maker, v in vol.loc[town].sort_values(ascending=False).items():
+                rows.append({"Town": town, "OEM": maker, reg_col: int(v)})
+    out = pd.DataFrame(rows, columns=["Town", "OEM", reg_col])
+    for seg in SEGMENTS:
+        out[seg] = None
+    out["Total %"] = None
     help_rows = [
         ["How to fill the Ratios sheet"],
-        ["Town: exactly as in the dashboard's Town filter (one row per town and segment)."],
-        ["OEM: leave blank to apply the town's ratios to every manufacturer. Write a name (e.g. Hero, TVS, Honda) to give that maker its own ratios in that town; it overrides the blank row."],
-        ["Segment: M1, M2, M3, S1, S2, S3, Scooter, Moped (one row each per town; leave a segment out or put 0 if a town has none)."],
-        ["Ratio: a fraction (0.45) or a percentage (45). Each town (or town + OEM) should add up to 100%; the app scales it if not."],
+        ["One row per town and manufacturer; segment columns M1, M2, M3, S1, S2, S3, Scooter, Moped. Enter percentages (35) or fractions (0.35)."],
+        ["Each row should add up to 100% (see Total %); the app scales a row to 100% if it doesn't, and tells you."],
+        [f"'{DEFAULT_OEM}' row: the split used for every maker in that town whose own row you leave empty. Fill it for every town."],
+        ["Leave a manufacturer's row empty to use its town's default. You can delete rows, but keep the Town and OEM names unchanged."],
+        [f"{reg_col}: registrations so far this FY in that town, for reference only (not uploaded)."],
         ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
     ]
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        pd.DataFrame(rows).to_excel(xw, sheet_name="Ratios", index=False)
+        out.to_excel(xw, sheet_name="Ratios", index=False)
         pd.DataFrame(help_rows).to_excel(xw, sheet_name="Instructions", index=False, header=False)
         ws = xw.book["Ratios"]
-        for col, w in zip("ABCD", (18, 16, 22, 10)):
+        first, last = get_column_letter(4), get_column_letter(3 + len(SEGMENTS))
+        tot = get_column_letter(4 + len(SEGMENTS))
+        bold, shade = Font(bold=True), PatternFill("solid", fgColor="EEF2F7")
+        for r in range(2, len(out) + 2):
+            ws[f"{tot}{r}"] = f'=IF(COUNT({first}{r}:{last}{r})=0,"",SUM({first}{r}:{last}{r}))'
+            if ws[f"B{r}"].value == DEFAULT_OEM:
+                for c in range(1, 5 + len(SEGMENTS)):
+                    ws.cell(row=r, column=c).font = bold
+                    ws.cell(row=r, column=c).fill = shade
+        ws.freeze_panes = "C2"
+        ws.auto_filter.ref = f"A1:{tot}{len(out) + 1}"
+        for col, w in (("A", 16), ("B", 44), ("C", 12)):
             ws.column_dimensions[col].width = w
-        xw.book["Instructions"].column_dimensions["A"].width = 120
+        for i in range(len(SEGMENTS) + 1):
+            ws.column_dimensions[get_column_letter(4 + i)].width = 9
+        xw.book["Instructions"].column_dimensions["A"].width = 130
     return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False, max_entries=2)
+def _template_cached(data: pd.DataFrame) -> bytes:
+    return ratio_template_xlsx(data)
 
 
 # ---------------------------------------------------------------- formatting
@@ -216,8 +254,7 @@ with st.sidebar:
         st.markdown("**Segment ratios**")
         _at = payload.get("segment_ratios_at")
         st.caption(f"{len(payload.get('segment_ratios') or [])} ratios saved" + (f", last upload {datetime.fromisoformat(_at.replace('Z', '+00:00')).astimezone(IST):%d %b %H:%M} IST" if _at else "") + ".")
-        _towns = sorted(pd.DataFrame(payload.get("offices") or [])["town"].dropna().unique()) if payload.get("offices") else []
-        st.download_button("Download template (Excel)", ratio_template_xlsx(_towns), file_name="segment_ratios_template.xlsx",
+        st.download_button("Download template (Excel)", _template_cached(df), file_name="segment_ratios_template.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl-ratio-template")
         up = st.file_uploader("Upload ratios (Excel or CSV)", type=["xlsx", "csv"], key="ratio_upload")
         if up is not None:

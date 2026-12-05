@@ -310,11 +310,24 @@ def clean_ratios(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     Columns are matched by name (Town, OEM/Maker/Manufacturer optional, Segment, Ratio/Share/%).
     Ratios may be fractions (0.4) or percentages (40); each town (or town+OEM) group is scaled to 100%."""
     notes: list[str] = []
+    raw = raw.dropna(axis=1, how="all")
+    raw = raw.loc[:, [not str(c).startswith("Unnamed") for c in raw.columns]]
     cols = {c: _norm(c) for c in raw.columns}
     pick = lambda *names: next((c for c, n in cols.items() if any(n == x or n.startswith(x) for x in names)), None)
     c_town, c_seg = pick("TOWN", "CITY"), pick("SEGMENT", "SEG")
     c_oem = pick("OEM", "MAKER", "MANUFACTURER", "BRAND")
     c_ratio = pick("RATIO", "SHARE", "%", "PERCENT", "SPLIT", "MIX")
+    if c_town and not (c_seg and c_ratio):
+        # wide sheet: one row per town (+ OEM), one column per segment
+        info = ("REG", "TOTAL", "VOLUME", "NOTE", "REMARK", "HUB", "RTO", "S NO", "SR", "SL")
+        seg_cols = [c for c, n in cols.items() if c not in (c_town, c_oem) and not any(n == x or n.startswith(x) for x in info)]
+        if not seg_cols:
+            raise ValueError("The sheet needs a Town column and one column per segment (or Town, Segment and Ratio columns).")
+        base = raw[[c_town] + ([c_oem] if c_oem else []) + seg_cols]
+        raw = base.melt(id_vars=[c_town] + ([c_oem] if c_oem else []), value_vars=seg_cols, var_name="Segment", value_name="Ratio")
+        raw["Segment"] = raw["Segment"].astype(str).str.strip()
+        cols = {c: _norm(c) for c in raw.columns}
+        c_seg, c_ratio = "Segment", "Ratio"
     if not (c_town and c_seg and c_ratio):
         raise ValueError("The sheet needs columns named Town, Segment and Ratio (OEM is optional).")
     df = pd.DataFrame({
@@ -323,7 +336,8 @@ def clean_ratios(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
         "segment": raw[c_seg].astype(str).str.strip(),
         "ratio": pd.to_numeric(raw[c_ratio].astype(str).str.replace("%", "", regex=False).str.strip(), errors="coerce"),
     })
-    df["oem"] = df["oem"].replace({"nan": "", "None": "", "All": "", "ALL": ""})
+    default_names = {"nan", "none", "all", "all makers", "all other makers", "all others", "other makers", "default", "*", "-"}
+    df.loc[df["oem"].str.lower().isin(default_names), "oem"] = ""
     df = df[(df["town"] != "") & (df["town"].str.lower() != "nan") & (df["segment"] != "") & df["ratio"].notna()]
     bad = df[df["ratio"] < 0]
     if len(bad):
@@ -361,7 +375,7 @@ def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, lis
     unknown_towns = sorted(set(r["town"]) - set(dash.df["town"].dropna()), key=str)
     if unknown_towns:
         notes.append("Towns in the sheet that aren't in the RTO mapping: " + ", ".join(unknown_towns[:8]) + ("…" if len(unknown_towns) > 8 else ""))
-    parts, missing = [], set()
+    parts, missing, no_default = [], set(), set()
     for (town, maker), regs in long.set_index(["town", "maker"])["regs"].items():
         g = by_town.get(_norm(town))
         if g is None:
@@ -377,11 +391,15 @@ def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, lis
         else:
             use = g[g["oem_n"] == ""]
         if use.empty:
+            no_default.add(town)
             parts.append((town, maker, "Unassigned", float(regs)))
             continue
         for s in use.itertuples():
             parts.append((town, maker, s.segment, float(regs) * float(s.ratio)))
     if missing:
         notes.append(f"No ratios for {len(missing)} town(s), shown as Unassigned: " + ", ".join(sorted(missing)[:8]) + ("…" if len(missing) > 8 else ""))
+    if no_default:
+        notes.append(f"Some makers have no ratios of their own and their town has no 'All other makers' row, so they show as Unassigned: "
+                     + ", ".join(sorted(no_default)[:8]) + ("…" if len(no_default) > 8 else ""))
     out = pd.DataFrame(parts, columns=["town", "maker", "segment", "regs"])
     return out, notes
