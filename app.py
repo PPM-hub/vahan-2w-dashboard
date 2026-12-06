@@ -167,7 +167,8 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
 
 
 @st.cache_data(show_spinner=False, max_entries=2)
-def _template_cached(data: pd.DataFrame) -> bytes:
+def _template_cached(data: pd.DataFrame, oems: tuple, segments: tuple) -> bytes:
+    # oems/segments are part of the cache key, so a code change to either gives a fresh file
     return ratio_template_xlsx(data)
 
 
@@ -270,7 +271,7 @@ with st.sidebar:
         st.markdown("**Segment ratios**")
         _at = payload.get("segment_ratios_at")
         st.caption(f"{len(payload.get('segment_ratios') or [])} ratios saved" + (f", last upload {datetime.fromisoformat(_at.replace('Z', '+00:00')).astimezone(IST):%d %b %H:%M} IST" if _at else "") + ".")
-        st.download_button("Download template (Excel)", _template_cached(df), file_name="segment_ratios_template.xlsx",
+        st.download_button("Download template (Excel)", _template_cached(df, tuple(TEMPLATE_OEMS), tuple(SEGMENTS)), file_name="segment_ratios_template.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl-ratio-template")
         up = st.file_uploader("Upload ratios (Excel or CSV)", type=["xlsx", "csv"], key="ratio_upload")
         if up is not None:
@@ -637,9 +638,11 @@ def segment_section():
 
     st.markdown("**By manufacturer**")
     mview = st.radio("Maker view", ["Registrations", "Share within segment"], horizontal=True, key="seg_maker_view", label_visibility="collapsed")
+    listed = {vl._norm(m_) for m_ in TEMPLATE_OEMS}
+    split = split.assign(maker=split["maker"].where(split["maker"].map(vl._norm).isin(listed), "Other makers"))
     mk = split.pivot_table(index="maker", columns="segment", values="regs", aggfunc="sum", fill_value=0).reindex(columns=seg_order, fill_value=0)
     mk_tot = mk.sum(axis=1)
-    mk = mk.loc[mk_tot.sort_values(ascending=False).index]
+    mk = mk.loc[sorted(mk.index, key=lambda m_: (m_ == "Other makers", -mk_tot[m_]))]
     mk_tot = mk_tot.loc[mk.index]
     mk_out = mk.div(mk.sum(axis=0).where(mk.sum(axis=0) > 0), axis=1) if mview == "Share within segment" else mk.round().astype(int)
     mk_out.insert(0, "Total", mk_tot.round().astype(int))
