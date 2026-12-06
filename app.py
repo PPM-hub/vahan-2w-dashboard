@@ -633,31 +633,61 @@ def segment_section():
     _wide_table(tw_out.reset_index().rename(columns={"town": "Town"}), "Town", tview == "Segment mix", "vahan_town_x_segment.csv")
 
     st.markdown("**By manufacturer**")
-    sp = split
     listed = {vl._norm(m_) for m_ in TEMPLATE_OEMS}
-    sp = sp.assign(maker=sp["maker"].where(sp["maker"].map(vl._norm).isin(listed), "Other makers"))
-    g = sp.groupby(["maker", "segment"])[["regs"]].sum()
-    tot_m = sp.groupby("maker")[["regs"]].sum()
-    makers_order = sorted(tot_m.index, key=lambda m_: (m_ == "Other makers", -tot_m.loc[m_, "regs"]))
-    out = pd.DataFrame({"Manufacturer": [short_name(m_, 22) if compact else m_ for m_ in makers_order]})
-    conf = {"Manufacturer": st.column_config.TextColumn("Manufacturer", pinned=True, width=118 if compact else None)}
-    blocks = [("Total", tot_m)] + [(sg, g.xs(sg, level="segment") if sg in g.index.get_level_values("segment") else None) for sg in seg_order]
-    csv_cols = {"Manufacturer": makers_order}
-    for name, blk in blocks:
-        blk = (blk if blk is not None else pd.DataFrame(columns=["regs"])).reindex(makers_order).fillna(0)
-        cols = [("Regs", blk["regs"], False),
-                ("Share", blk["regs"] / blk["regs"].sum() if blk["regs"].sum() else blk["regs"] * 0, True)]
-        for lab, vals, is_share in cols:
-            key_ = f"{name} {lab}"
-            out[key_] = (vals.values * 100) if is_share else vals.round().astype(int).values
-            csv_cols[key_] = (vals.values * 100).round(2) if is_share else vals.round().astype(int).values
-            conf[key_] = (st.column_config.NumberColumn(key_, format="%.1f%%") if is_share
-                          else st.column_config.NumberColumn(key_, format="localized"))
-    st.dataframe(out, column_config=conf, hide_index=True, width="stretch", height=min(520, 38 + 35 * max(len(out), 1)))
-    st.download_button("Download CSV", pd.DataFrame(csv_cols).to_csv(index=False).encode("utf-8"),
-                       file_name="vahan_manufacturer_x_segment.csv", mime="text/csv", key="dl-mk-seg")
+    sp = split.assign(maker=split["maker"].where(split["maker"].map(vl._norm).isin(listed), "Other makers"))
+    town_hub = dict(zip(offices["town"], offices["hub"])) if len(offices) else {}
+    sp = sp.assign(hub=sp["town"].map(town_hub).fillna("Unmapped"))
+    csv_parts = []
+
+    def mk_table(part: pd.DataFrame, level: str, area: str, key: str) -> None:
+        g = part.groupby(["maker", "segment"])[["regs"]].sum()
+        tot_m = part.groupby("maker")[["regs"]].sum()
+        order = sorted(tot_m.index, key=lambda m_: (m_ == "Other makers", -tot_m.loc[m_, "regs"]))
+        out = pd.DataFrame({"Manufacturer": [short_name(m_, 22) if compact else m_ for m_ in order]})
+        conf = {"Manufacturer": st.column_config.TextColumn("Manufacturer", pinned=True, width=118 if compact else None)}
+        csv_cols = {"Level": level, "Area": area, "Manufacturer": order}
+        segs_here = set(g.index.get_level_values("segment"))
+        for name, blk in [("Total", tot_m)] + [(sg, g.xs(sg, level="segment") if sg in segs_here else None) for sg in seg_order]:
+            blk = (blk if blk is not None else pd.DataFrame(columns=["regs"])).reindex(order).fillna(0).astype(float)
+            share = blk["regs"] / blk["regs"].sum() if blk["regs"].sum() else blk["regs"] * 0
+            for lab, vals, is_share in (("Regs", blk["regs"], False), ("Share", share, True)):
+                col = f"{name} {lab}"
+                out[col] = (vals.values * 100) if is_share else vals.round().astype(int).values
+                csv_cols[col] = (vals.values * 100).round(2) if is_share else vals.round().astype(int).values
+                conf[col] = (st.column_config.NumberColumn(col, format="%.1f%%") if is_share
+                             else st.column_config.NumberColumn(col, format="localized"))
+        st.dataframe(out, column_config=conf, hide_index=True, width="stretch", height=38 + 35 * max(len(out), 1), key=key)
+        csv_parts.append(pd.DataFrame(csv_cols))
+
+    def hub_rank(frame: pd.DataFrame, col: str) -> list:
+        v = frame.groupby(col)["regs"].sum()
+        return sorted(v.index, key=lambda x: -v[x])
+
+    if towns:  # 1. towns picked: each town on its own
+        for tw in [t_ for t_ in towns if t_ in set(sp["town"])]:
+            st.markdown(f"**{tw}**")
+            mk_table(sp[sp["town"] == tw], "Town", tw, f"seg-mk-town-{tw}")
+        if len(towns) > 1:
+            st.markdown("**Selected towns total**")
+            mk_table(sp, "Total", "Selected towns", "seg-mk-seltowns")
+    else:      # 2. hubs picked, or 3. nothing picked: each hub (all its towns), towns behind an expander
+        for hb in hub_rank(sp, "hub"):
+            part = sp[sp["hub"] == hb]
+            st.markdown(f"**{hb} hub**")
+            mk_table(part, "Hub", hb, f"seg-mk-hub-{hb}")
+            hub_towns = hub_rank(part, "town")
+            with st.expander(f"{hb} hub · {len(hub_towns)} town{'s' if len(hub_towns) != 1 else ''}"):
+                for tw in hub_towns:
+                    st.markdown(f"**{tw}**")
+                    mk_table(part[part["town"] == tw], "Town", tw, f"seg-mk-town-{tw}")
+        if not hubs or len(hubs) > 1:
+            st.markdown("**Rajasthan total**" if not hubs else "**Selected hubs total**")
+            mk_table(sp, "Total", "Rajasthan" if not hubs else "Selected hubs", "seg-mk-total")
+    if csv_parts:
+        st.download_button("Download CSV (all tables)", pd.concat(csv_parts, ignore_index=True).to_csv(index=False).encode("utf-8"),
+                           file_name="vahan_manufacturer_x_segment.csv", mime="text/csv", key="dl-mk-seg")
     st.caption("Regs = estimated registrations in the segment (Vahan registrations × your town ratios). "
-               "Share = the maker's market share within that segment (Total: within all petrol registrations).")
+               "Share = the maker's market share within that segment in that area (Total: within all its petrol registrations).")
 
 
 if compact:
