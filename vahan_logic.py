@@ -265,10 +265,23 @@ class Dash:
 
 
 # ---------------------------------------------------------------- town x OEM share
-def is_petrol(fuel) -> bool:
-    """Petrol 2W for the segment split: PETROL and blends such as PETROL(E20). EV, CNG, flex-fuel are out."""
+EV_FUELS = ("PURE EV", "ELECTRIC(BOV)")
+FUEL_TYPES = ("Petrol", "EV")
+
+
+def is_ev(fuel) -> bool:
     f = str(fuel or "").strip().upper()
-    return f == "PETROL" or f.startswith("PETROL(E")
+    return f in EV_FUELS or f.startswith("ELECTRIC")
+
+
+def fuel_type(fuel) -> str:
+    """'EV' for PURE EV and ELECTRIC(BOV); everything else (petrol, E20, CNG, flex-fuel...) is 'Petrol'."""
+    return "EV" if is_ev(fuel) else "Petrol"
+
+
+def is_petrol(fuel) -> bool:
+    """Petrol fuel type: every fuel except PURE EV and ELECTRIC(BOV)."""
+    return not is_ev(fuel)
 
 
 def town_oem(dash: "Dash") -> pd.DataFrame:

@@ -124,7 +124,7 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
     out["Total %"] = None
     help_rows = [
         ["How to fill the Ratios sheet"],
-        ["Petrol two-wheelers only (PETROL + PETROL(E20)): the segment split ignores EV, CNG and flex-fuel registrations."],
+        ["Petrol fuel type only: every fuel except PURE EV and ELECTRIC(BOV), which the segment split leaves out."],
         ["One row per town and manufacturer; segment columns M1, M2, M3, S1, S2, S3, Scooter, Moped. Enter percentages (35) or fractions (0.35)."],
         ["Each row should add up to 100% (see Total %); the app scales a row to 100% if it doesn't, and tells you."],
         [f"'{DEFAULT_OEM}' row: the split used for every maker in that town whose own row you leave empty. Fill it for every town."],
@@ -294,13 +294,13 @@ else:
     st.title("Rajasthan two-wheeler registrations")
     st.caption("Vahan 4 · Two-wheelers (2WN + 2WT + 2WIC) · by RTO, manufacturer and fuel")
 
-_picked = sum(bool(st.session_state.get(n)) for n in ("f_hub", "f_town", "f_rto", "f_month", "f_fuel"))
+_picked = sum(bool(st.session_state.get(n)) for n in ("f_hub", "f_town", "f_rto", "f_month", "f_ftype", "f_fuel"))
 if compact:
     _box = st.expander(f"Filters{f' · {_picked} in use' if _picked else ''}", expanded=False)
-    _r1, _r2, _r3 = _box.columns(2), _box.columns(2), _box.columns(2)
-    c = [_r1[0], _r1[1], _r2[0], _r2[1], _r3[0], _r3[1]]
+    _rows = [_box.columns(2) for _ in range(4)]
+    c = [col for row in _rows for col in row]
 else:
-    c = st.columns(6)
+    c = st.columns(7)
 hubs = c[0].multiselect("Hub", sorted(offices["hub"].unique()) if len(offices) else [], placeholder="All hubs", key="f_hub")
 town_opts = sorted(offices[offices["hub"].isin(hubs) | (not hubs)]["town"].unique()) if len(offices) else []
 towns = c[1].multiselect("Town", town_opts, placeholder="All towns", key="f_town")
@@ -310,8 +310,15 @@ rtos = c[2].multiselect("RTO", list(rto_labels), format_func=lambda k: rto_label
 fy_opts = sorted(df["fy"].unique().tolist(), reverse=True)
 fys = c[3].multiselect("Year", fy_opts, default=[cur_fy] if cur_fy in fy_opts else fy_opts[:1], format_func=lambda y: f"FY {y % 100:02d}-{(y + 1) % 100:02d}", placeholder="All years", key="f_fy")
 months = c[4].multiselect("Month", vl.FY_MONTHS, format_func=lambda m: vl.MONTH_NAMES[m], placeholder="All months", key="f_month")
-fuel_opts = df.groupby("fuel")["regs"].sum().sort_values(ascending=False).index.tolist()
-fuels = c[5].multiselect("Fuel", fuel_opts, placeholder="All fuels", key="f_fuel")
+ftypes = c[5].multiselect("Fuel type", list(vl.FUEL_TYPES), placeholder="Petrol + EV", key="f_ftype",
+                          help="EV = PURE EV + ELECTRIC(BOV). Petrol = every other fuel (PETROL, PETROL(E20), CNG, flex-fuel…).")
+fuel_opts = [x for x in df.groupby("fuel")["regs"].sum().sort_values(ascending=False).index.tolist()
+             if not ftypes or vl.fuel_type(x) in ftypes]
+if st.session_state.get("f_fuel"):
+    st.session_state["f_fuel"] = [x for x in st.session_state["f_fuel"] if x in fuel_opts]
+fuels_picked = c[6].multiselect("Fuel", fuel_opts, placeholder="All fuels", key="f_fuel")
+fuels = fuels_picked or (fuel_opts if ftypes else [])
+fuel_label = ", ".join(fuels_picked) if fuels_picked else (" + ".join(ftypes) if ftypes else "")
 
 f = vl.Filters(hubs=hubs, towns=towns, rtos=rtos, fys=fys, months=months, fuels=fuels)
 d = vl.Dash(df, f, prog)
@@ -326,7 +333,7 @@ place = (", ".join(rto_labels.get(r, r) for r in rtos) if 0 < len(rtos) <= 2 els
 years = " + ".join(vl.fy_label(y) for y in d.fys)
 pm_name = vl.month_label(prog.month) if prog.month else ""
 ly_fy = vl.fy_label(d.fys[0] - 1) if d.fys else ""
-lede = f"**{place}, {years}{', ' + ', '.join(fuels) if fuels else ''}:** {fmt(k['regs'])} registrations"
+lede = f"**{place}, {years}{', ' + fuel_label if fuel_label else ''}:** {fmt(k['regs'])} registrations"
 if k["change"] is not None:
     lede += f", **{pct(k['change'])}** on the same months of {ly_fy}"
     if k["pm_in"]:
@@ -564,7 +571,7 @@ def town_section():
     csv = long.assign(share=(long["share"] * 100).round(2)).rename(columns={"share": "share_in_town_%"}).to_csv(index=False).encode("utf-8")
     _wide_table(wide, "Town", view == "Market share", "vahan_town_x_manufacturer.csv", csv)
     st.caption(f"Each cell is the maker's share of that town's registrations for {span or 'the selection'}"
-               f"{', ' + ', '.join(fuels) if fuels else ''}. Hub, town, RTO, year, month and fuel filters apply. "
+               f"{', ' + fuel_label if fuel_label else ''}. Hub, town, RTO, year, month and fuel filters apply. "
                "Download gives every maker, not just the top ones.")
 
 
@@ -584,9 +591,9 @@ def segment_section():
         return
     petrol = sorted(x for x in df["fuel"].dropna().unique() if vl.is_petrol(x))
     use_fuels = [x for x in f.fuels if x in petrol] if f.fuels else petrol
-    st.caption("Petrol two-wheelers only (" + " + ".join(petrol) + "); EV, CNG and flex-fuel are left out.")
+    st.caption("Petrol fuel type only: every fuel except PURE EV and ELECTRIC(BOV), which are left out.")
     if not use_fuels:
-        st.info("Segments cover petrol two-wheelers only, and the Fuel filter leaves petrol out. Add a petrol fuel to see them.")
+        st.info("Segments cover the Petrol fuel type only, and the fuel filters leave it out. Pick Petrol to see them.")
         return
     dp = vl.Dash(df, dataclasses.replace(f, fuels=use_fuels), prog)
     ratios = _ratios_frame(tuple((x["town"], x.get("oem") or "", x["segment"], x["ratio"]) for x in saved))
