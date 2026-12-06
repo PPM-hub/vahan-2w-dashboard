@@ -265,6 +265,12 @@ class Dash:
 
 
 # ---------------------------------------------------------------- town x OEM share
+def is_petrol(fuel) -> bool:
+    """Petrol 2W for the segment split: PETROL and blends such as PETROL(E20). EV, CNG, flex-fuel are out."""
+    f = str(fuel or "").strip().upper()
+    return f == "PETROL" or f.startswith("PETROL(E")
+
+
 def town_oem(dash: "Dash") -> pd.DataFrame:
     """Long table: town, maker, regs, share (within the town), town_total — for the current filters."""
     d = dash._slice()
@@ -319,8 +325,10 @@ def clean_ratios(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     c_ratio = pick("RATIO", "SHARE", "%", "PERCENT", "SPLIT", "MIX")
     if c_town and not (c_seg and c_ratio):
         # wide sheet: one row per town (+ OEM), one column per segment
-        info = ("REG", "TOTAL", "VOLUME", "NOTE", "REMARK", "HUB", "RTO", "S NO", "SR", "SL")
-        seg_cols = [c for c, n in cols.items() if c not in (c_town, c_oem) and not any(n == x or n.startswith(x) for x in info)]
+        words = ("REG", "TOTAL", "VOLUME", "NOTE", "REMARK", "VAHAN")   # info columns, e.g. "Petrol regs FY26-27", "Total %"
+        lead = ("HUB", "RTO", "S NO", "SR", "SL", "#")
+        is_info = lambda n: any(t.startswith(w) for t in n.split() for w in words) or any(n == x or n.startswith(x + " ") for x in lead)
+        seg_cols = [c for c, n in cols.items() if c not in (c_town, c_oem) and not is_info(n)]
         if not seg_cols:
             raise ValueError("The sheet needs a Town column and one column per segment (or Town, Segment and Ratio columns).")
         base = raw[[c_town] + ([c_oem] if c_oem else []) + seg_cols]

@@ -13,6 +13,7 @@ import json
 import os
 from datetime import datetime, timezone, timedelta
 
+import dataclasses
 import pandas as pd
 import plotly.graph_objects as go
 import requests
@@ -103,13 +104,16 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
     buf = io.BytesIO()
+    towns_all = sorted(data["town"].dropna().unique())
+    if "fuel" in data.columns:
+        data = data[data["fuel"].map(vl.is_petrol)]
     fy = int(data["fy"].max()) if len(data) else None
     ref = data[data["fy"] == fy] if fy else data
     vol = ref.dropna(subset=["town"]).groupby(["town", "maker"])["regs"].sum()
     vol = vol[vol > 0]
-    reg_col = f"Regs FY{fy % 100:02d}-{(fy + 1) % 100:02d}" if fy else "Regs"
+    reg_col = f"Petrol regs FY{fy % 100:02d}-{(fy + 1) % 100:02d}" if fy else "Petrol regs"
     rows = []
-    for town in sorted(data["town"].dropna().unique()):
+    for town in towns_all:
         rows.append({"Town": town, "OEM": DEFAULT_OEM, reg_col: None})
         if town in vol.index.get_level_values(0):
             for maker, v in vol.loc[town].sort_values(ascending=False).items():
@@ -120,11 +124,12 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
     out["Total %"] = None
     help_rows = [
         ["How to fill the Ratios sheet"],
+        ["Petrol two-wheelers only (PETROL + PETROL(E20)): the segment split ignores EV, CNG and flex-fuel registrations."],
         ["One row per town and manufacturer; segment columns M1, M2, M3, S1, S2, S3, Scooter, Moped. Enter percentages (35) or fractions (0.35)."],
         ["Each row should add up to 100% (see Total %); the app scales a row to 100% if it doesn't, and tells you."],
         [f"'{DEFAULT_OEM}' row: the split used for every maker in that town whose own row you leave empty. Fill it for every town."],
         ["Leave a manufacturer's row empty to use its town's default. You can delete rows, but keep the Town and OEM names unchanged."],
-        [f"{reg_col}: registrations so far this FY in that town, for reference only (not uploaded)."],
+        [f"{reg_col}: petrol registrations so far this FY in that town, for reference only (not uploaded)."],
         ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
     ]
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
@@ -577,10 +582,17 @@ def segment_section():
         st.info("Upload your town-wise segment ratios to split these registrations into your segments: "
                 "menu (top left) → Admin → enter the admin key → Download template, fill it in, Upload ratios → Save ratios.")
         return
+    petrol = sorted(x for x in df["fuel"].dropna().unique() if vl.is_petrol(x))
+    use_fuels = [x for x in f.fuels if x in petrol] if f.fuels else petrol
+    st.caption("Petrol two-wheelers only (" + " + ".join(petrol) + "); EV, CNG and flex-fuel are left out.")
+    if not use_fuels:
+        st.info("Segments cover petrol two-wheelers only, and the Fuel filter leaves petrol out. Add a petrol fuel to see them.")
+        return
+    dp = vl.Dash(df, dataclasses.replace(f, fuels=use_fuels), prog)
     ratios = _ratios_frame(tuple((x["town"], x.get("oem") or "", x["segment"], x["ratio"]) for x in saved))
-    split, notes = vl.segment_split(d, ratios)
+    split, notes = vl.segment_split(dp, ratios)
     if split.empty:
-        st.info("No registrations for this selection.")
+        st.info("No petrol registrations for this selection.")
         return
     seg = split.groupby("segment")["regs"].sum()
     seg = seg.reindex(segment_order(seg.index))
