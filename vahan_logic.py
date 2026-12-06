@@ -296,7 +296,8 @@ def town_oem(dash: "Dash") -> pd.DataFrame:
     """Long table: town, maker, regs, share (within the town), town_total — for the current filters."""
     d = dash._slice()
     d = d[d["fy"].isin(dash.fys)]
-    g = d.groupby(["town", "maker"], as_index=False)["regs"].sum()
+    d = d.assign(regs_pm=d["regs"].where(d["month"] == dash.prog.month, 0) if dash.pm_in else 0)
+    g = d.groupby(["town", "maker"], as_index=False)[["regs", "regs_pm"]].sum()
     g = g[g["regs"] > 0]
     tot = g.groupby("town")["regs"].transform("sum")
     g["town_total"] = tot
@@ -394,11 +395,11 @@ def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, lis
     notes: list[str] = []
     long = town_oem(dash)
     if long.empty:
-        return pd.DataFrame(columns=["town", "maker", "segment", "regs"]), notes
+        return pd.DataFrame(columns=["town", "maker", "segment", "regs", "regs_pm"]), notes
     if ratios is None or ratios.empty:
         listed = {_norm(m) for m in SEGMENT_OEMS}
         seg = long["maker"].map(lambda m: "Unassigned" if _norm(m) in listed else OTHERS_SEGMENT)
-        out = long[["town", "maker", "regs"]].assign(segment=seg)
+        out = long[["town", "maker", "regs", "regs_pm"]].assign(segment=seg)
         return out, ["No segment ratios uploaded yet."]
     r = ratios.copy()
     r["town_n"], r["oem_n"] = r["town"].map(_norm), r["oem"].map(_norm)
@@ -408,14 +409,15 @@ def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, lis
         notes.append("Towns in the sheet that aren't in the RTO mapping: " + ", ".join(unknown_towns[:8]) + ("…" if len(unknown_towns) > 8 else ""))
     parts, missing, no_default = [], set(), set()
     listed = {_norm(m) for m in SEGMENT_OEMS}
-    for (town, maker), regs in long.set_index(["town", "maker"])["regs"].items():
+    for row in long.itertuples(index=False):
+        town, maker, regs, rpm = row.town, row.maker, row.regs, row.regs_pm
         if _norm(maker) not in listed:
-            parts.append((town, maker, OTHERS_SEGMENT, float(regs)))
+            parts.append((town, maker, OTHERS_SEGMENT, float(regs), float(rpm)))
             continue
         g = by_town.get(_norm(town))
         if g is None:
             missing.add(town)
-            parts.append((town, maker, "Unassigned", float(regs)))
+            parts.append((town, maker, "Unassigned", float(regs), float(rpm)))
             continue
         mk = _norm(maker)
         oem_rows = g[g["oem_n"] != ""]
@@ -427,14 +429,14 @@ def segment_split(dash: "Dash", ratios: pd.DataFrame) -> tuple[pd.DataFrame, lis
             use = g[g["oem_n"] == ""]
         if use.empty:
             no_default.add(town)
-            parts.append((town, maker, "Unassigned", float(regs)))
+            parts.append((town, maker, "Unassigned", float(regs), float(rpm)))
             continue
         for s in use.itertuples():
-            parts.append((town, maker, s.segment, float(regs) * float(s.ratio)))
+            parts.append((town, maker, s.segment, float(regs) * float(s.ratio), float(rpm) * float(s.ratio)))
     if missing:
         notes.append(f"No ratios for {len(missing)} town(s), shown as Unassigned: " + ", ".join(sorted(missing)[:8]) + ("…" if len(missing) > 8 else ""))
     if no_default:
         notes.append(f"Some of the {len(SEGMENT_OEMS)} listed makers have no ratios in these towns, so they show as Unassigned: "
                      + ", ".join(sorted(no_default)[:8]) + ("…" if len(no_default) > 8 else ""))
-    out = pd.DataFrame(parts, columns=["town", "maker", "segment", "regs"])
+    out = pd.DataFrame(parts, columns=["town", "maker", "segment", "regs", "regs_pm"])
     return out, notes
