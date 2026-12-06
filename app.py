@@ -95,22 +95,12 @@ def segment_order(names) -> list:
     return sorted(names, key=lambda n: (str(n) == "Unassigned", rank.get(str(n).strip().lower(), len(SEGMENTS)), str(n)))
 
 
-DEFAULT_OEM = "All other makers"
-# manufacturers listed in the ratio template (user's list, 6 Dec 2026); others use their town's default row
-TEMPLATE_OEMS = [
-    "HERO MOTOCORP LTD", "HONDA MOTORCYCLE AND SCOOTER INDIA (P) LTD", "TVS MOTOR COMPANY LTD", "BAJAJ AUTO LTD",
-    "ROYAL-ENFIELD (UNIT OF EICHER LTD)", "SUZUKI MOTORCYCLE INDIA PVT LTD", "INDIA YAMAHA MOTOR PVT LTD",
-    "CLASSIC LEGENDS PVT LTD", "BMW INDIA PVT LTD", "PIAGGIO VEHICLES PVT LTD", "INDIA KAWASAKI MOTORS PVT LTD",
-    "TRIUMPH MOTORCYCLES (INDIA) PVT LTD", "ADISHWAR AUTO RIDE INDIA PVT LTD", "GUANGDONG TAYO (IMPORTER: ADISHWAR AUTO)",
-    "DUCATI INDIA PVT LTD", "HARLEY DAVIDSON (IMPORTER: HERO MOTOCORP)", "ZHEJIANG CHANGLING (IMPORTER: ADISHWAR AUTO)",
-    "QIANJIANG-KEEWAY (IMPORTER: ADISHWAR AUTO)",
-]
+TEMPLATE_OEMS = list(vl.SEGMENT_OEMS)  # user's list, 6 Dec 2026; every other maker goes 100% to vl.OTHERS_SEGMENT
 
 
 def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
-    """One row per town x manufacturer (biggest first), plus an 'All other makers' row per town; one column per segment."""
+    """One row per town x listed manufacturer (biggest first); one column per segment."""
     import io
-    from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
     buf = io.BytesIO()
     towns_all = sorted(data["town"].dropna().unique())
@@ -124,7 +114,6 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
     reg_col = f"Petrol regs FY{fy % 100:02d}-{(fy + 1) % 100:02d}" if fy else "Petrol regs"
     rows = []
     for town in towns_all:
-        rows.append({"Town": town, "OEM": DEFAULT_OEM, reg_col: None})
         if town in vol.index.get_level_values(0):
             for maker, v in vol.loc[town].sort_values(ascending=False).items():
                 rows.append({"Town": town, "OEM": maker, reg_col: int(v)})
@@ -137,9 +126,8 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
         ["Petrol fuel type only: every fuel except PURE EV and ELECTRIC(BOV), which the segment split leaves out."],
         ["One row per town and manufacturer; segment columns M1, M2, M3, S1, S2, S3, Scooter, Moped. Enter percentages (35) or fractions (0.35)."],
         ["Each row should add up to 100% (see Total %); the app scales a row to 100% if it doesn't, and tells you."],
-        [f"'{DEFAULT_OEM}' row: the split used for every maker in that town whose own row you leave empty. Fill it for every town."],
-        ["Only the 18 listed petrol manufacturers get their own rows; any other maker uses its town's default."],
-        ["Leave a manufacturer's row empty to use its town's default. You can delete rows, but keep the Town and OEM names unchanged."],
+        ["Only Hero, Honda, TVS, Bajaj, Royal Enfield, Yamaha and Suzuki get rows. Every other maker is counted 100% in S2 automatically."],
+        ["Fill every row: a listed maker with no ratios in its town shows as Unassigned. Keep the Town and OEM names unchanged."],
         [f"{reg_col}: petrol registrations so far this FY in that town, for reference only (not uploaded)."],
         ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
     ]
@@ -149,13 +137,8 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
         ws = xw.book["Ratios"]
         first, last = get_column_letter(4), get_column_letter(3 + len(SEGMENTS))
         tot = get_column_letter(4 + len(SEGMENTS))
-        bold, shade = Font(bold=True), PatternFill("solid", fgColor="EEF2F7")
         for r in range(2, len(out) + 2):
             ws[f"{tot}{r}"] = f'=IF(COUNT({first}{r}:{last}{r})=0,"",SUM({first}{r}:{last}{r}))'
-            if ws[f"B{r}"].value == DEFAULT_OEM:
-                for c in range(1, 5 + len(SEGMENTS)):
-                    ws.cell(row=r, column=c).font = bold
-                    ws.cell(row=r, column=c).fill = shade
         ws.freeze_panes = "C2"
         ws.auto_filter.ref = f"A1:{tot}{len(out) + 1}"
         for col, w in (("A", 16), ("B", 44), ("C", 12)):
@@ -603,7 +586,9 @@ def segment_section():
         return
     petrol = sorted(x for x in df["fuel"].dropna().unique() if vl.is_petrol(x))
     use_fuels = [x for x in f.fuels if x in petrol] if f.fuels else petrol
-    st.caption("Petrol fuel type only: every fuel except PURE EV and ELECTRIC(BOV), which are left out.")
+    st.caption("Petrol fuel type only: every fuel except PURE EV and ELECTRIC(BOV), which are left out. "
+               "Hero, Honda, TVS, Bajaj, Royal Enfield, Yamaha and Suzuki use your town ratios; every other maker counts 100% in "
+               + vl.OTHERS_SEGMENT + ".")
     if not use_fuels:
         st.info("Segments cover the Petrol fuel type only, and the fuel filters leave it out. Pick Petrol to see them.")
         return
