@@ -246,12 +246,17 @@ with st.sidebar:
         load_payload.clear()
         st.rerun()
     with st.expander("Admin"):
-        key = st.text_input("Admin key", type="password", help="Only needed to start a fresh pull from Vahan.")
-        if st.button("Refresh now", disabled=not key):
-            ok, msg = start_refresh(key)
-            (st.success if ok else st.error)(msg)
+        key = st.text_input("Admin key", type="password", help="Needed for Refresh now and Save ratios.")
+        if st.button("Refresh now"):
+            if not (key or "").strip():
+                st.error("Enter the admin key first.")
+            else:
+                ok, msg = start_refresh(key.strip())
+                (st.success if ok else st.error)(msg)
         st.divider()
         st.markdown("**Segment ratios**")
+        if st.session_state.get("ratio_msg"):
+            st.success(st.session_state.pop("ratio_msg"))
         _at = payload.get("segment_ratios_at")
         st.caption(f"{len(payload.get('segment_ratios') or [])} ratios saved" + (f", last upload {datetime.fromisoformat(_at.replace('Z', '+00:00')).astimezone(IST):%d %b %H:%M} IST" if _at else "") + ".")
         st.download_button("Download template (Excel)", _template_cached(df, tuple(TEMPLATE_OEMS), tuple(SEGMENTS)), file_name="segment_ratios_template.xlsx",
@@ -271,11 +276,17 @@ with st.sidebar:
                     st.warning(n_)
                 st.dataframe(clean.assign(ratio=(clean["ratio"] * 100).round(1)).rename(columns={"ratio": "ratio %"}).head(50),
                              hide_index=True, height=220)
-                if st.button("Save ratios", disabled=not key or clean.empty, help="Replaces all saved ratios"):
-                    ok, msg = save_ratios(key, clean)
-                    (st.success if ok else st.error)(msg)
-                    if ok:
-                        load_payload.clear()
+                if st.button("Save ratios", type="primary", disabled=clean.empty, help="Replaces all saved ratios"):
+                    if not (key or "").strip():
+                        st.error("Enter the admin key above first, then click Save ratios again.")
+                    else:
+                        with st.spinner("Saving ratios…"):
+                            ok, msg = save_ratios(key.strip(), clean)
+                        if ok:
+                            st.session_state["ratio_msg"] = msg
+                            load_payload.clear()
+                            st.rerun()
+                        st.error(msg)
             except Exception as e:  # noqa: BLE001
                 st.error(f"Couldn't read that file: {e}")
 
