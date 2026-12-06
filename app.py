@@ -612,18 +612,11 @@ def segment_section():
     seg = split.groupby("segment")["regs"].sum()
     seg = seg.reindex(segment_order(seg.index))
     total = seg.sum()
-    _fac = dp.prog.factor if dp.pm_in else 1
-    seg_pr = (seg + split.groupby("segment")["regs_pm"].sum().reindex(seg.index).fillna(0) * (_fac - 1))
     summary = pd.DataFrame({"Segment": seg.index, "Registrations": seg.round().astype(int).values,
                             "Share": (seg / total * 100).values if total else 0})
     sconf = {"Segment": st.column_config.TextColumn(pinned=True),
              "Registrations": st.column_config.NumberColumn(format="localized"),
              "Share": st.column_config.ProgressColumn(format="%.1f%%", min_value=0, max_value=100)}
-    if _fac != 1:
-        summary.insert(2, "Registrations PR", seg_pr.round().astype(int).values)
-        summary["Share PR"] = (seg_pr / seg_pr.sum() * 100).values if seg_pr.sum() else 0
-        sconf["Registrations PR"] = st.column_config.NumberColumn(format="localized")
-        sconf["Share PR"] = st.column_config.NumberColumn(format="%.1f%%")
     st.dataframe(summary, hide_index=True, width="stretch", column_config=sconf)
     for n_ in notes:
         st.caption("Note: " + n_)
@@ -640,26 +633,20 @@ def segment_section():
     _wide_table(tw_out.reset_index().rename(columns={"town": "Town"}), "Town", tview == "Segment mix", "vahan_town_x_segment.csv")
 
     st.markdown("**By manufacturer**")
-    fac = dp.prog.factor
-    pr_on = dp.pm_in and fac != 1
-    sp = split.assign(regs_pr=split["regs"] + split["regs_pm"] * (fac - 1) if pr_on else split["regs"])
+    sp = split
     listed = {vl._norm(m_) for m_ in TEMPLATE_OEMS}
     sp = sp.assign(maker=sp["maker"].where(sp["maker"].map(vl._norm).isin(listed), "Other makers"))
-    g = sp.groupby(["maker", "segment"])[["regs", "regs_pr"]].sum()
-    tot_m = sp.groupby("maker")[["regs", "regs_pr"]].sum()
+    g = sp.groupby(["maker", "segment"])[["regs"]].sum()
+    tot_m = sp.groupby("maker")[["regs"]].sum()
     makers_order = sorted(tot_m.index, key=lambda m_: (m_ == "Other makers", -tot_m.loc[m_, "regs"]))
     out = pd.DataFrame({"Manufacturer": [short_name(m_, 22) if compact else m_ for m_ in makers_order]})
     conf = {"Manufacturer": st.column_config.TextColumn("Manufacturer", pinned=True, width=118 if compact else None)}
     blocks = [("Total", tot_m)] + [(sg, g.xs(sg, level="segment") if sg in g.index.get_level_values("segment") else None) for sg in seg_order]
     csv_cols = {"Manufacturer": makers_order}
     for name, blk in blocks:
-        blk = (blk if blk is not None else pd.DataFrame(columns=["regs", "regs_pr"])).reindex(makers_order).fillna(0)
-        cols = [("Regs", blk["regs"], False)]
-        if pr_on:
-            cols.append(("PR", blk["regs_pr"], False))
-        cols.append(("Share", blk["regs"] / blk["regs"].sum() if blk["regs"].sum() else blk["regs"] * 0, True))
-        if pr_on:
-            cols.append(("Share PR", blk["regs_pr"] / blk["regs_pr"].sum() if blk["regs_pr"].sum() else blk["regs_pr"] * 0, True))
+        blk = (blk if blk is not None else pd.DataFrame(columns=["regs"])).reindex(makers_order).fillna(0)
+        cols = [("Regs", blk["regs"], False),
+                ("Share", blk["regs"] / blk["regs"].sum() if blk["regs"].sum() else blk["regs"] * 0, True)]
         for lab, vals, is_share in cols:
             key_ = f"{name} {lab}"
             out[key_] = (vals.values * 100) if is_share else vals.round().astype(int).values
@@ -669,10 +656,8 @@ def segment_section():
     st.dataframe(out, column_config=conf, hide_index=True, width="stretch", height=min(520, 38 + 35 * max(len(out), 1)))
     st.download_button("Download CSV", pd.DataFrame(csv_cols).to_csv(index=False).encode("utf-8"),
                        file_name="vahan_manufacturer_x_segment.csv", mime="text/csv", key="dl-mk-seg")
-    pm_txt = (f"PR = pro-rata: {vl.MONTH_NAMES[int(dp.prog.month[5:7])]} to date × {dp.prog.days}/{dp.prog.elapsed} days. "
-              if pr_on else "")
     st.caption("Regs = estimated registrations in the segment (Vahan registrations × your town ratios). "
-               "Share = the maker's market share within that segment (Total: within all petrol registrations). " + pm_txt)
+               "Share = the maker's market share within that segment (Total: within all petrol registrations).")
 
 
 if compact:
