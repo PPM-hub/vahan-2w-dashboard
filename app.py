@@ -96,6 +96,15 @@ def segment_order(names) -> list:
 
 
 DEFAULT_OEM = "All other makers"
+# manufacturers listed in the ratio template (user's list, 6 Dec 2026); others use their town's default row
+TEMPLATE_OEMS = [
+    "HERO MOTOCORP LTD", "HONDA MOTORCYCLE AND SCOOTER INDIA (P) LTD", "TVS MOTOR COMPANY LTD", "BAJAJ AUTO LTD",
+    "ROYAL-ENFIELD (UNIT OF EICHER LTD)", "SUZUKI MOTORCYCLE INDIA PVT LTD", "INDIA YAMAHA MOTOR PVT LTD",
+    "CLASSIC LEGENDS PVT LTD", "BMW INDIA PVT LTD", "PIAGGIO VEHICLES PVT LTD", "INDIA KAWASAKI MOTORS PVT LTD",
+    "TRIUMPH MOTORCYCLES (INDIA) PVT LTD", "ADISHWAR AUTO RIDE INDIA PVT LTD", "GUANGDONG TAYO (IMPORTER: ADISHWAR AUTO)",
+    "DUCATI INDIA PVT LTD", "HARLEY DAVIDSON (IMPORTER: HERO MOTOCORP)", "ZHEJIANG CHANGLING (IMPORTER: ADISHWAR AUTO)",
+    "QIANJIANG-KEEWAY (IMPORTER: ADISHWAR AUTO)",
+]
 
 
 def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
@@ -111,6 +120,7 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
     ref = data[data["fy"] == fy] if fy else data
     vol = ref.dropna(subset=["town"]).groupby(["town", "maker"])["regs"].sum()
     vol = vol[vol > 0]
+    vol = vol[vol.index.get_level_values("maker").map(vl._norm).isin({vl._norm(m) for m in TEMPLATE_OEMS})]
     reg_col = f"Petrol regs FY{fy % 100:02d}-{(fy + 1) % 100:02d}" if fy else "Petrol regs"
     rows = []
     for town in towns_all:
@@ -128,6 +138,7 @@ def ratio_template_xlsx(data: pd.DataFrame) -> bytes:
         ["One row per town and manufacturer; segment columns M1, M2, M3, S1, S2, S3, Scooter, Moped. Enter percentages (35) or fractions (0.35)."],
         ["Each row should add up to 100% (see Total %); the app scales a row to 100% if it doesn't, and tells you."],
         [f"'{DEFAULT_OEM}' row: the split used for every maker in that town whose own row you leave empty. Fill it for every town."],
+        ["Only the 18 listed petrol manufacturers get their own rows; any other maker uses its town's default."],
         ["Leave a manufacturer's row empty to use its town's default. You can delete rows, but keep the Town and OEM names unchanged."],
         [f"{reg_col}: petrol registrations so far this FY in that town, for reference only (not uploaded)."],
         ["Upload: dashboard menu (top left) > Admin > enter admin key > Upload ratios > Save ratios."],
